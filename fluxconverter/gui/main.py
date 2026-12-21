@@ -1,461 +1,589 @@
 from __future__ import annotations
 
 import sys
-from typing import List
+from pathlib import Path
 
-from PySide6.QtCore import Qt, QSize, QUrl
-from PySide6.QtGui import QAction, QIcon, QDragEnterEvent, QDropEvent
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QToolBar,
-    QFileDialog, QMessageBox, QTableWidget, QTableWidgetItem, QPushButton,
-    QGroupBox, QLabel, QComboBox, QSpinBox, QLineEdit, QCheckBox, QRadioButton,
-    QStatusBar, QGridLayout, QTabWidget
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QRadioButton,
+    QSpinBox,
+    QStatusBar,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QToolBar,
+    QVBoxLayout,
+    QWidget,
 )
-import requests
+
+from fluxconverter.core.convert import (
+    AUDIO_FORMATS,
+    IMAGE_FORMATS,
+    VIDEO_FORMATS,
+    ConvertOptions,
+    Destination,
+    codecs_for_format,
+    convert_file,
+)
+from fluxconverter.core.probe import kind_for_path, probe
+
+TAB_KINDS = ("audio", "video", "image")
+FILE_FILTERS = {
+    "audio": "Audio Files (*.mp3 *.wav *.flac *.m4a *.aac *.ogg *.opus)",
+    "video": "Video Files (*.mp4 *.webm *.avi *.mov *.mkv *.m4v)",
+    "image": "Image Files (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp)",
+}
+TABLE_HEADERS = {
+    "audio": ["File", "Size", "Bitrate", "Sample rate", "Channels", "Status"],
+    "video": ["File", "Size", "Resolution", "Duration", "Codec", "Bitrate", "Status"],
+    "image": ["File", "Size", "Dimensions", "Format", "Status"],
+}
+
+
+class ConvertWorker(QThread):
+    row_started = Signal(int)
+    row_progress = Signal(int, int)
+    row_finished = Signal(int, bool, str)
+    batch_finished = Signal(int, int)
+
+    def __init__(self, jobs: list[tuple[int, Path, ConvertOptions, Destination]]):
+        super().__init__()
+        self.jobs = jobs
+        self._cancel = False
+
+    def cancel(self) -> None:
+        self._cancel = True
+
+    def run(self) -> None:
+        succeeded = 0
+        failed = 0
+        for row, path, options, destination in self.jobs:
+            if self._cancel:
+                self.row_finished.emit(row, False, "Cancelled")
+                failed += 1
+                continue
+            self.row_started.emit(row)
+            try:
+                result = convert_file(
+                    path,
+                    options,
+                    destination,
+                    on_progress=lambda percent, current=row: self.row_progress.emit(current, percent),
+                )
+                succeeded += 1
+                self.row_finished.emit(row, True, str(result.output_path))
+            except Exception as exc:
+                failed += 1
+                self.row_finished.emit(row, False, str(exc))
+        self.batch_finished.emit(succeeded, failed)
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("FluxConverter — Media Conversion Tool")
-        self.resize(1000, 700)
+        self.setWindowTitle("FluxConverter")
+        screen = QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen else None
+        width = min(980, available.width() - 24) if available else 980
+        height = min(640, available.height() - 24) if available else 640
+        self.resize(width, height)
+        self.setMinimumSize(760, 520)
+        self.setAcceptDrops(True)
+        self.worker: ConvertWorker | None = None
+        self.last_dir = str(Path.home())
 
-        # --- Toolbar ---
-        tb = QToolBar("Main")
-        tb.setIconSize(QSize(20, 20))
-        tb.setMovable(False)
-        self.addToolBar(Qt.TopToolBarArea, tb)
+        self._build_toolbar()
+        self._build_body()
+        self._update_status()
 
-        self.act_add_files = QAction(QIcon.fromTheme("document-open"), "Add files", self)
-        self.act_add_folder = QAction(QIcon.fromTheme("folder-open"), "Add folder", self)
-        self.act_remove = QAction(QIcon.fromTheme("edit-delete"), "Remove", self)
-        self.act_process = QAction(QIcon.fromTheme("media-playback-start"), "Process", self)
+    def _build_toolbar(self) -> None:
+        toolbar = QToolBar("Main")
+        toolbar.setMovable(False)
+        toolbar.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        self.addToolBar(Qt.TopToolBarArea, toolbar)
 
-        tb.addAction(self.act_add_files)
-        tb.addAction(self.act_add_folder)
-        tb.addAction(self.act_remove)
-        tb.addSeparator()
-        tb.addAction(self.act_process)
+        self.act_add_files = QAction("Add files", self)
+        self.act_add_folder = QAction("Add folder", self)
+        self.act_remove = QAction("Remove", self)
+        self.act_convert = QAction("Convert", self)
+        self.act_cancel = QAction("Cancel", self)
+        self.act_cancel.setEnabled(False)
 
-        donate_btn = QPushButton("Donate")
-        donate_btn.setFixedHeight(26)
-        tb.addWidget(QWidget())  # spacer (placeholder)
-        tb.addSeparator()
-        tb.addWidget(donate_btn)
+        toolbar.addAction(self.act_add_files)
+        toolbar.addAction(self.act_add_folder)
+        toolbar.addAction(self.act_remove)
+        toolbar.addSeparator()
+        toolbar.addAction(self.act_convert)
+        toolbar.addAction(self.act_cancel)
 
-        # --- Central layout with tabs ---
-        central = QWidget()
-        self.setCentralWidget(central)
-        v = QVBoxLayout(central)
-        v.setContentsMargins(8, 6, 8, 6)
-        v.setSpacing(6)
-
-        # Create tab widget
-        self.tab_widget = QTabWidget()
-        v.addWidget(self.tab_widget)
-
-        # Create tabs
-        self.create_audio_tab()
-        self.create_video_tab()
-        self.create_image_tab()
-
-        # Common destination controls
-        self.create_destination_controls()
-        v.addLayout(self.dest_layout)
-
-        # --- Status bar ---
-        sb = QStatusBar()
-        self.setStatusBar(sb)
-        sb.showMessage("Standby — No files loaded")
-
-        # --- Wire up actions ---
         self.act_add_files.triggered.connect(self.add_files)
         self.act_add_folder.triggered.connect(self.add_folder)
         self.act_remove.triggered.connect(self.remove_selected)
-        self.act_process.triggered.connect(self.process_files)
-        self.btn_browse.clicked.connect(self.choose_dest)
+        self.act_convert.triggered.connect(self.convert_queue)
+        self.act_cancel.triggered.connect(self.cancel_conversion)
 
-        # Defaults
-        self.le_dest.setText(str(self.default_download_path()))
+    def _build_body(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(8)
 
-    def create_audio_tab(self):
-        """Create the Audio conversion tab."""
-        audio_tab = QWidget()
-        layout = QVBoxLayout(audio_tab)
-        
-        # File table
-        self.audio_table = QTableWidget(0, 6, self)
-        self.audio_table.setHorizontalHeaderLabels(
-            ["File", "Size (MB)", "Bitrate", "Mode", "Rate", "Status"]
-        )
-        self.audio_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.audio_table.setAlternatingRowColors(True)
-        self.audio_table.horizontalHeader().setStretchLastSection(True)
-        self.audio_table.verticalHeader().setVisible(False)
-        
-        # Enable drag and drop
-        self.audio_table.setAcceptDrops(True)
-        self.audio_table.setDragDropMode(QTableWidget.DropOnly)
-        
-        layout.addWidget(self.audio_table)
+        self.tabs = QTabWidget()
+        self.tables: dict[str, QTableWidget] = {}
+        self.tabs.addTab(self._audio_tab(), "Audio")
+        self.tabs.addTab(self._video_tab(), "Video")
+        self.tabs.addTab(self._image_tab(), "Image")
+        self.tabs.currentChanged.connect(lambda _: self._update_status())
+        layout.addWidget(self.tabs)
+        layout.addLayout(self._destination_controls())
 
-        # Audio-specific controls
+        status = QStatusBar()
+        self.setStatusBar(status)
+
+    def _audio_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        self.tables["audio"] = self._make_table("audio")
+        layout.addWidget(self.tables["audio"])
+
         controls = QHBoxLayout()
-        
-        # Bitrate group
-        gb_bitrate = QGroupBox("Bitrate")
-        g = QGridLayout(gb_bitrate)
-        g.addWidget(QLabel("Mode:"), 0, 0)
-        self.audio_cb_mode = QComboBox()
-        self.audio_cb_mode.addItems(["Average", "Constant", "Variable"])
-        g.addWidget(self.audio_cb_mode, 0, 1)
-        g.addWidget(QLabel("Rate (kbps):"), 1, 0)
-        self.audio_sb_kbps = QSpinBox()
-        self.audio_sb_kbps.setRange(8, 512)
-        self.audio_sb_kbps.setValue(130)
-        g.addWidget(self.audio_sb_kbps, 1, 1)
-        controls.addWidget(gb_bitrate)
+        format_box = QGroupBox("Output")
+        grid = QGridLayout(format_box)
+        grid.addWidget(QLabel("Format"), 0, 0)
+        self.audio_format = QComboBox()
+        self.audio_format.addItems(AUDIO_FORMATS)
+        grid.addWidget(self.audio_format, 0, 1)
+        grid.addWidget(QLabel("Sample rate"), 1, 0)
+        self.audio_sample = QComboBox()
+        self.audio_sample.addItems(["Keep original", "44100 Hz", "48000 Hz", "32000 Hz", "22050 Hz"])
+        grid.addWidget(self.audio_sample, 1, 1)
+        controls.addWidget(format_box)
 
-        # Audio format group
-        gb_format = QGroupBox("Output Format")
-        g2 = QGridLayout(gb_format)
-        g2.addWidget(QLabel("Audio Format:"), 0, 0)
-        self.audio_cb_format = QComboBox()
-        self.audio_cb_format.addItems(["mp3", "wav", "flac", "m4a", "aac"])
-        g2.addWidget(self.audio_cb_format, 0, 1)
-        g2.addWidget(QLabel("Sample Rate:"), 1, 0)
-        self.audio_cb_sample = QComboBox()
-        self.audio_cb_sample.addItems(["44100 Hz", "48000 Hz", "32000 Hz", "22050 Hz"])
-        g2.addWidget(self.audio_cb_sample, 1, 1)
-        controls.addWidget(gb_format)
-
+        bitrate_box = QGroupBox("Bitrate")
+        grid = QGridLayout(bitrate_box)
+        grid.addWidget(QLabel("Rate (kbps)"), 0, 0)
+        self.audio_bitrate = QSpinBox()
+        self.audio_bitrate.setRange(32, 320)
+        self.audio_bitrate.setValue(192)
+        grid.addWidget(self.audio_bitrate, 0, 1)
+        controls.addWidget(bitrate_box)
+        controls.addStretch()
         layout.addLayout(controls)
-        self.tab_widget.addTab(audio_tab, "🎵 Audio")
+        return tab
 
-    def create_video_tab(self):
-        """Create the Video conversion tab."""
-        video_tab = QWidget()
-        layout = QVBoxLayout(video_tab)
-        
-        # File table
-        self.video_table = QTableWidget(0, 7, self)
-        self.video_table.setHorizontalHeaderLabels(
-            ["File", "Size (MB)", "Resolution", "Duration", "Codec", "Bitrate", "Status"]
-        )
-        self.video_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.video_table.setAlternatingRowColors(True)
-        self.video_table.horizontalHeader().setStretchLastSection(True)
-        self.video_table.verticalHeader().setVisible(False)
-        
-        # Enable drag and drop
-        self.video_table.setAcceptDrops(True)
-        self.video_table.setDragDropMode(QTableWidget.DropOnly)
-        
-        layout.addWidget(self.video_table)
+    def _video_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        self.tables["video"] = self._make_table("video")
+        layout.addWidget(self.tables["video"])
 
-        # Video-specific controls
         controls = QHBoxLayout()
-        
-        # Video format group
-        gb_format = QGroupBox("Output Format")
-        g = QGridLayout(gb_format)
-        g.addWidget(QLabel("Video Format:"), 0, 0)
-        self.video_cb_format = QComboBox()
-        self.video_cb_format.addItems(["mp4", "webm", "avi", "mov"])
-        g.addWidget(self.video_cb_format, 0, 1)
-        g.addWidget(QLabel("Codec:"), 1, 0)
-        self.video_cb_codec = QComboBox()
-        self.video_cb_codec.addItems(["H.264", "H.265", "VP9", "AV1"])
-        g.addWidget(self.video_cb_codec, 1, 1)
-        controls.addWidget(gb_format)
+        format_box = QGroupBox("Output")
+        grid = QGridLayout(format_box)
+        grid.addWidget(QLabel("Format"), 0, 0)
+        self.video_format = QComboBox()
+        self.video_format.addItems(VIDEO_FORMATS)
+        self.video_format.currentTextChanged.connect(self._sync_video_codecs)
+        grid.addWidget(self.video_format, 0, 1)
+        grid.addWidget(QLabel("Codec"), 1, 0)
+        self.video_codec = QComboBox()
+        grid.addWidget(self.video_codec, 1, 1)
+        controls.addWidget(format_box)
 
-        # Quality group
-        gb_quality = QGroupBox("Quality")
-        g2 = QGridLayout(gb_quality)
-        g2.addWidget(QLabel("Resolution:"), 0, 0)
-        self.video_cb_resolution = QComboBox()
-        self.video_cb_resolution.addItems(["Original", "4K (3840x2160)", "1080p (1920x1080)", "720p (1280x720)", "480p (854x480)"])
-        g2.addWidget(self.video_cb_resolution, 0, 1)
-        g2.addWidget(QLabel("Bitrate:"), 1, 0)
-        self.video_cb_bitrate = QComboBox()
-        self.video_cb_bitrate.addItems(["Auto", "50 Mbps", "25 Mbps", "10 Mbps", "5 Mbps", "2 Mbps"])
-        g2.addWidget(self.video_cb_bitrate, 1, 1)
-        controls.addWidget(gb_quality)
-
-        layout.addLayout(controls)
-        self.tab_widget.addTab(video_tab, "🎬 Video")
-
-    def create_image_tab(self):
-        """Create the Image conversion tab."""
-        image_tab = QWidget()
-        layout = QVBoxLayout(image_tab)
-        
-        # File table
-        self.image_table = QTableWidget(0, 6, self)
-        self.image_table.setHorizontalHeaderLabels(
-            ["File", "Size (MB)", "Dimensions", "Format", "Quality", "Status"]
+        quality_box = QGroupBox("Quality")
+        grid = QGridLayout(quality_box)
+        grid.addWidget(QLabel("Resolution"), 0, 0)
+        self.video_resolution = QComboBox()
+        self.video_resolution.addItems(
+            ["Original", "4K (3840x2160)", "1080p (1920x1080)", "720p (1280x720)", "480p (854x480)"]
         )
-        self.image_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.image_table.setAlternatingRowColors(True)
-        self.image_table.horizontalHeader().setStretchLastSection(True)
-        self.image_table.verticalHeader().setVisible(False)
-        
-        # Enable drag and drop
-        self.image_table.setAcceptDrops(True)
-        self.image_table.setDragDropMode(QTableWidget.DropOnly)
-        
-        layout.addWidget(self.image_table)
-
-        # Image-specific controls
-        controls = QHBoxLayout()
-        
-        # Image format group
-        gb_format = QGroupBox("Output Format")
-        g = QGridLayout(gb_format)
-        g.addWidget(QLabel("Image Format:"), 0, 0)
-        self.image_cb_format = QComboBox()
-        self.image_cb_format.addItems(["webp", "png", "jpg", "jpeg", "bmp", "tiff"])
-        g.addWidget(self.image_cb_format, 0, 1)
-        g.addWidget(QLabel("Quality:"), 1, 0)
-        self.image_sb_quality = QSpinBox()
-        self.image_sb_quality.setRange(1, 100)
-        self.image_sb_quality.setValue(80)
-        g.addWidget(self.image_sb_quality, 1, 1)
-        controls.addWidget(gb_format)
-
-        # Resize group
-        gb_resize = QGroupBox("Resize")
-        g2 = QGridLayout(gb_resize)
-        g2.addWidget(QLabel("Width:"), 0, 0)
-        self.image_sb_width = QSpinBox()
-        self.image_sb_width.setRange(1, 8192)
-        self.image_sb_width.setValue(1920)
-        g2.addWidget(self.image_sb_width, 0, 1)
-        g2.addWidget(QLabel("Height:"), 1, 0)
-        self.image_sb_height = QSpinBox()
-        self.image_sb_height.setRange(1, 8192)
-        self.image_sb_height.setValue(1080)
-        g2.addWidget(self.image_sb_height, 1, 1)
-        controls.addWidget(gb_resize)
-
-        # AI Upscaling group
-        gb_ai = QGroupBox("AI Upscaling")
-        g3 = QGridLayout(gb_ai)
-        self.image_chk_ai = QCheckBox("Enable AI Upscaling")
-        g3.addWidget(self.image_chk_ai, 0, 0, 1, 2)
-        g3.addWidget(QLabel("Model:"), 1, 0)
-        self.image_cb_ai_model = QComboBox()
-        self.image_cb_ai_model.addItems(["Real-ESRGAN", "GFPGAN", "SwinIR"])
-        g3.addWidget(self.image_cb_ai_model, 1, 1)
-        g3.addWidget(QLabel("Scale:"), 2, 0)
-        self.image_cb_ai_scale = QComboBox()
-        self.image_cb_ai_scale.addItems(["2x", "4x", "8x"])
-        g3.addWidget(self.image_cb_ai_scale, 2, 1)
-        controls.addWidget(gb_ai)
-
+        grid.addWidget(self.video_resolution, 0, 1)
+        grid.addWidget(QLabel("Bitrate"), 1, 0)
+        self.video_bitrate = QComboBox()
+        self.video_bitrate.addItems(["Auto", "50 Mbps", "25 Mbps", "10 Mbps", "5 Mbps", "2 Mbps"])
+        grid.addWidget(self.video_bitrate, 1, 1)
+        controls.addWidget(quality_box)
+        controls.addStretch()
         layout.addLayout(controls)
-        self.tab_widget.addTab(image_tab, "🖼️ Image")
+        self._sync_video_codecs(self.video_format.currentText())
+        return tab
 
-    def create_destination_controls(self):
-        """Create common destination controls."""
-        self.dest_layout = QHBoxLayout()
-        
-        # Destination group
-        gb_dest = QGroupBox("Destination")
-        g = QGridLayout(gb_dest)
+    def _image_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        self.tables["image"] = self._make_table("image")
+        layout.addWidget(self.tables["image"])
+
+        controls = QHBoxLayout()
+        format_box = QGroupBox("Output")
+        grid = QGridLayout(format_box)
+        grid.addWidget(QLabel("Format"), 0, 0)
+        self.image_format = QComboBox()
+        self.image_format.addItems(IMAGE_FORMATS)
+        grid.addWidget(self.image_format, 0, 1)
+        grid.addWidget(QLabel("Quality"), 1, 0)
+        self.image_quality = QSpinBox()
+        self.image_quality.setRange(1, 100)
+        self.image_quality.setValue(80)
+        grid.addWidget(self.image_quality, 1, 1)
+        controls.addWidget(format_box)
+
+        resize_box = QGroupBox("Resize")
+        grid = QGridLayout(resize_box)
+        self.image_resize = QCheckBox("Resize images")
+        grid.addWidget(self.image_resize, 0, 0, 1, 2)
+        grid.addWidget(QLabel("Width"), 1, 0)
+        self.image_width = QSpinBox()
+        self.image_width.setRange(1, 8192)
+        self.image_width.setValue(1920)
+        grid.addWidget(self.image_width, 1, 1)
+        grid.addWidget(QLabel("Height"), 2, 0)
+        self.image_height = QSpinBox()
+        self.image_height.setRange(1, 8192)
+        self.image_height.setValue(1080)
+        grid.addWidget(self.image_height, 2, 1)
+        self.image_keep_aspect = QCheckBox("Keep aspect ratio")
+        self.image_keep_aspect.setChecked(True)
+        grid.addWidget(self.image_keep_aspect, 3, 0, 1, 2)
+        controls.addWidget(resize_box)
+        controls.addStretch()
+        layout.addLayout(controls)
+        return tab
+
+    def _destination_controls(self) -> QHBoxLayout:
+        layout = QHBoxLayout()
+        box = QGroupBox("Destination")
+        grid = QGridLayout(box)
         self.rb_custom = QRadioButton("Custom folder")
         self.rb_custom.setChecked(True)
-        self.le_dest = QLineEdit()
-        self.btn_browse = QPushButton("...")
-        self.rb_output_folder = QRadioButton('Create "output" folder')
+        self.dest_edit = QLineEdit(str(self._default_destination()))
+        self.btn_browse = QPushButton("Browse")
+        self.rb_output_folder = QRadioButton('Create an "output" folder next to each file')
         self.rb_replace = QRadioButton("Replace original")
-        
-        g.addWidget(self.rb_custom, 0, 0)
-        g.addWidget(self.le_dest, 0, 1)
-        g.addWidget(self.btn_browse, 0, 2)
-        g.addWidget(self.rb_output_folder, 1, 0, 1, 3)
-        g.addWidget(self.rb_replace, 2, 0, 1, 3)
-        
-        self.dest_layout.addWidget(gb_dest)
+        grid.addWidget(self.rb_custom, 0, 0)
+        grid.addWidget(self.dest_edit, 0, 1)
+        grid.addWidget(self.btn_browse, 0, 2)
+        grid.addWidget(self.rb_output_folder, 1, 0, 1, 3)
+        grid.addWidget(self.rb_replace, 2, 0, 1, 3)
+        self.btn_browse.clicked.connect(self.choose_destination)
+        layout.addWidget(box)
+        return layout
 
-    # --- Slots ---
-    def add_files(self):
-        current_tab = self.tab_widget.currentIndex()
-        if current_tab == 0:  # Audio
-            files, _ = QFileDialog.getOpenFileNames(self, "Add audio files", "", "Audio Files (*.mp3 *.wav *.flac *.m4a *.aac)")
-        elif current_tab == 1:  # Video
-            files, _ = QFileDialog.getOpenFileNames(self, "Add video files", "", "Video Files (*.mp4 *.webm *.avi *.mov *.mkv)")
-        else:  # Image
-            files, _ = QFileDialog.getOpenFileNames(self, "Add image files", "", "Image Files (*.png *.jpg *.jpeg *.bmp *.tiff *.webp)")
-        
-        for f in files:
-            self._append_row(f, current_tab)
+    def _make_table(self, kind: str) -> QTableWidget:
+        headers = TABLE_HEADERS[kind]
+        table = QTableWidget(0, len(headers))
+        table.setHorizontalHeaderLabels(headers)
+        table.setSelectionBehavior(QTableWidget.SelectRows)
+        table.setSelectionMode(QTableWidget.ExtendedSelection)
+        table.setAlternatingRowColors(True)
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setStretchLastSection(True)
+        return table
 
-    def add_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "Add folder")
-        if folder:
-            current_tab = self.tab_widget.currentIndex()
-            self._append_row(folder + "/*", current_tab)
+    def current_kind(self) -> str:
+        return TAB_KINDS[self.tabs.currentIndex()]
 
-    def remove_selected(self):
-        current_tab = self.tab_widget.currentIndex()
-        table = self._get_current_table()
-        rows = sorted({i.row() for i in table.selectedIndexes()}, reverse=True)
-        for r in rows:
-            table.removeRow(r)
+    def current_table(self) -> QTableWidget:
+        return self.tables[self.current_kind()]
 
-    def process_files(self):
-        current_tab = self.tab_widget.currentIndex()
-        table = self._get_current_table()
-        count = table.rowCount()
-        if count == 0:
-            QMessageBox.information(self, "Nothing to do", "No files in the queue.")
+    def add_files(self) -> None:
+        kind = self.current_kind()
+        files, _ = QFileDialog.getOpenFileNames(
+            self, f"Add {kind} files", self.last_dir, FILE_FILTERS[kind]
+        )
+        if files:
+            self.last_dir = str(Path(files[0]).parent)
+            for path in files:
+                self._add_path(Path(path), kind)
+
+    def add_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Add folder", self.last_dir)
+        if not folder:
             return
-        
-        # Process first file for now
-        # Get full path from tooltip since we only show filename
-        first_path = table.item(0, 0).toolTip()
-        out_dir = self.le_dest.text()
-        
-        # Get format and options based on current tab
-        if current_tab == 0:  # Audio
-            fmt = self.audio_cb_format.currentText()
-            options = {}
-        elif current_tab == 1:  # Video
-            fmt = self.video_cb_format.currentText()
-            options = {}
-        else:  # Image
-            fmt = self.image_cb_format.currentText()
-            options = {
-                "ai_upscaling": self.image_chk_ai.isChecked(),
-                "ai_model": self.image_cb_ai_model.currentText() if self.image_chk_ai.isChecked() else None,
-                "ai_scale": self.image_cb_ai_scale.currentText() if self.image_chk_ai.isChecked() else None,
-                "quality": self.image_sb_quality.value(),
-                "width": self.image_sb_width.value(),
-                "height": self.image_sb_height.value()
-            }
-        
-        try:
-            resp = requests.post(
-                "http://127.0.0.1:7845/run",
-                json={
-                    "input_path": first_path,
-                    "output_dir": out_dir,
-                    "output_format": fmt,
-                    "options": options,
-                },
-                timeout=10,
-            )
-            if resp.ok:
-                result = resp.json()
-                job_id = result.get("job_id")
-                output_path = result.get("output_path")
-                
-                # Update status in table
-                table.setItem(0, -1, QTableWidgetItem("Processing..."))
-                
-                # Show success message
-                QMessageBox.information(
-                    self, 
-                    "Conversion Started", 
-                    f"Job ID: {job_id}\nOutput: {output_path}\n\nCheck the output directory for your converted file."
-                )
-                
-                # Start monitoring progress
-                self.monitor_job(job_id, 0, current_tab)
-            else:
-                QMessageBox.warning(self, "Error", f"API error: {resp.status_code}")
-        except Exception as e:
-            QMessageBox.critical(self, "Request failed", str(e))
+        self.last_dir = folder
+        kind = self.current_kind()
+        added = 0
+        for path in sorted(Path(folder).iterdir()):
+            if path.is_file() and kind_for_path(path) == kind:
+                self._add_path(path, kind)
+                added += 1
+        if added == 0:
+            QMessageBox.information(self, "No matching files", f"No {kind} files were found in that folder.")
 
-    def choose_dest(self):
-        d = QFileDialog.getExistingDirectory(self, "Choose destination", self.le_dest.text())
-        if d:
-            self.le_dest.setText(d)
+    def remove_selected(self) -> None:
+        if self.worker and self.worker.isRunning():
+            return
+        table = self.current_table()
+        rows = sorted({index.row() for index in table.selectedIndexes()}, reverse=True)
+        for row in rows:
+            table.removeRow(row)
+        self._update_status()
+
+    def choose_destination(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Choose destination", self.dest_edit.text())
+        if folder:
+            self.dest_edit.setText(folder)
             self.rb_custom.setChecked(True)
 
-    # --- Helpers ---
-    def _get_current_table(self):
-        """Get the current table based on active tab."""
-        current_tab = self.tab_widget.currentIndex()
-        if current_tab == 0:
-            return self.audio_table
-        elif current_tab == 1:
-            return self.video_table
-        else:
-            return self.image_table
+    def convert_queue(self) -> None:
+        if self.worker and self.worker.isRunning():
+            return
+        kind = self.current_kind()
+        table = self.current_table()
+        if table.rowCount() == 0:
+            QMessageBox.information(self, "Nothing to convert", "Add files to the queue first.")
+            return
 
-    def _append_row(self, path: str, tab_index: int):
-        """Add a row to the appropriate table."""
-        if tab_index == 0:
-            table = self.audio_table
-            headers = ["File", "Size (MB)", "Bitrate", "Mode", "Rate", "Status"]
-        elif tab_index == 1:
-            table = self.video_table
-            headers = ["File", "Size (MB)", "Resolution", "Duration", "Codec", "Bitrate", "Status"]
-        else:
-            table = self.image_table
-            headers = ["File", "Size (MB)", "Dimensions", "Format", "Quality", "Status"]
-        
-        row = table.rowCount()
-        table.insertRow(row)
-        
-        def item(text):
-            it = QTableWidgetItem(text)
-            it.setFlags(it.flags() ^ Qt.ItemIsEditable)
-            return it
-        
-        # Extract just the filename from the path
-        from pathlib import Path
-        filename = Path(path).name
-        
-        table.setItem(row, 0, item(filename))
-        # Store the full path as tooltip for reference
-        table.item(row, 0).setToolTip(path)
-        for i in range(1, len(headers) - 1):
-            table.setItem(row, i, item("—"))
-        table.setItem(row, len(headers) - 1, item("Queued"))
+        destination = self._current_destination()
+        if destination is None:
+            return
+        if destination.mode == "replace":
+            answer = QMessageBox.question(
+                self,
+                "Replace original files?",
+                "Converted files will replace the originals. Continue?",
+            )
+            if answer != QMessageBox.Yes:
+                return
 
-    def monitor_job(self, job_id: str, row: int, tab_index: int):
-        """Simple job monitoring."""
-        try:
-            resp = requests.get(f"http://127.0.0.1:7845/status/{job_id}", timeout=5)
-            if resp.ok:
-                status = resp.json()
-                table = self._get_current_table()
-                if status["status"] == "completed":
-                    table.setItem(row, -1, QTableWidgetItem("Completed"))
-                elif status["status"] == "failed":
-                    table.setItem(row, -1, QTableWidgetItem(f"Failed: {status.get('error', 'Unknown error')}"))
-                elif status["status"] == "processing":
-                    table.setItem(row, -1, QTableWidgetItem(f"Processing... {status.get('progress', 0)}%"))
-        except Exception:
-            pass
+        options = self._current_options(kind)
+        jobs = []
+        for row in range(table.rowCount()):
+            path = Path(table.item(row, 0).data(Qt.UserRole))
+            jobs.append((row, path, options, destination))
+            self._set_status(table, row, "Queued")
 
-    def default_download_path(self):
-        from pathlib import Path
-        p = Path.home() / "Desktop"
-        return str(p if p.exists() else Path.home())
+        self._set_busy(True)
+        self.worker = ConvertWorker(jobs)
+        self.worker.row_started.connect(lambda row: self._set_status(self.current_table(), row, "Converting..."))
+        self.worker.row_progress.connect(self._on_progress)
+        self.worker.row_finished.connect(self._on_row_finished)
+        self.worker.batch_finished.connect(self._on_batch_finished)
+        self.worker.start()
+        self.statusBar().showMessage(f"Converting {len(jobs)} file(s)...")
 
-    # --- Drag and Drop ---
-    def dragEnterEvent(self, event: QDragEnterEvent):
+    def cancel_conversion(self) -> None:
+        if self.worker and self.worker.isRunning():
+            self.worker.cancel()
+            self.statusBar().showMessage("Cancelling after the current file...")
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
 
-    def dropEvent(self, event: QDropEvent):
-        files = [url.toLocalFile() for url in event.mimeData().urls()]
-        current_tab = self.tab_widget.currentIndex()
-        for file_path in files:
-            if file_path:
-                self._append_row(file_path, current_tab)
+    def dropEvent(self, event: QDropEvent) -> None:
+        paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.toLocalFile()]
+        added = 0
+        for path in paths:
+            if path.is_dir():
+                for child in sorted(path.iterdir()):
+                    added += int(self._add_dropped(child))
+            else:
+                added += int(self._add_dropped(path))
+        if added:
+            self._update_status()
         event.acceptProposedAction()
 
+    def _add_dropped(self, path: Path) -> bool:
+        kind = kind_for_path(path)
+        if kind is None:
+            return False
+        self.tabs.setCurrentIndex(TAB_KINDS.index(kind))
+        self._add_path(path, kind)
+        return True
 
-def main():
+    def _add_path(self, path: Path, kind: str) -> None:
+        table = self.tables[kind]
+        for row in range(table.rowCount()):
+            existing = table.item(row, 0)
+            if existing and existing.data(Qt.UserRole) == str(path):
+                return
+
+        row = table.rowCount()
+        table.insertRow(row)
+        name_item = QTableWidgetItem(path.name)
+        name_item.setData(Qt.UserRole, str(path))
+        name_item.setToolTip(str(path))
+        table.setItem(row, 0, name_item)
+
+        try:
+            info = probe(path)
+            values = self._row_values(kind, info)
+        except Exception as exc:
+            values = ["—"] * (table.columnCount() - 2)
+            table.setItem(row, table.columnCount() - 1, QTableWidgetItem(f"Unreadable: {exc}"))
+            for column, value in enumerate(values, start=1):
+                table.setItem(row, column, QTableWidgetItem(value))
+            self._update_status()
+            return
+
+        for column, value in enumerate(values, start=1):
+            table.setItem(row, column, QTableWidgetItem(value))
+        table.setItem(row, table.columnCount() - 1, QTableWidgetItem("Queued"))
+        self._update_status()
+
+    def _row_values(self, kind: str, info) -> list[str]:
+        size = _format_size(info.size_bytes)
+        if kind == "audio":
+            return [
+                size,
+                f"{info.bitrate_kbps} kbps" if info.bitrate_kbps else "—",
+                f"{info.sample_rate} Hz" if info.sample_rate else "—",
+                str(info.channels) if info.channels else "—",
+            ]
+        if kind == "video":
+            resolution = f"{info.width}x{info.height}" if info.width and info.height else "—"
+            return [
+                size,
+                resolution,
+                _format_duration(info.duration_sec),
+                info.codec or "—",
+                f"{info.bitrate_kbps} kbps" if info.bitrate_kbps else "—",
+            ]
+        dimensions = f"{info.width}x{info.height}" if info.width and info.height else "—"
+        return [size, dimensions, info.format_name or "—"]
+
+    def _current_options(self, kind: str) -> ConvertOptions:
+        if kind == "audio":
+            sample = self.audio_sample.currentText()
+            sample_rate = None if sample == "Keep original" else int(sample.split()[0])
+            return ConvertOptions(
+                kind="audio",
+                output_format=self.audio_format.currentText(),
+                audio_bitrate_kbps=self.audio_bitrate.value(),
+                sample_rate=sample_rate,
+            )
+        if kind == "video":
+            return ConvertOptions(
+                kind="video",
+                output_format=self.video_format.currentText(),
+                video_codec=self.video_codec.currentText(),
+                resolution=self.video_resolution.currentText(),
+                video_bitrate=self.video_bitrate.currentText(),
+            )
+        return ConvertOptions(
+            kind="image",
+            output_format=self.image_format.currentText(),
+            quality=self.image_quality.value(),
+            resize=self.image_resize.isChecked(),
+            width=self.image_width.value(),
+            height=self.image_height.value(),
+            keep_aspect=self.image_keep_aspect.isChecked(),
+        )
+
+    def _current_destination(self) -> Destination | None:
+        if self.rb_replace.isChecked():
+            return Destination(mode="replace")
+        if self.rb_output_folder.isChecked():
+            return Destination(mode="output_folder")
+        folder = self.dest_edit.text().strip()
+        if not folder:
+            QMessageBox.warning(self, "Destination needed", "Choose a destination folder.")
+            return None
+        return Destination(mode="custom", custom_dir=Path(folder))
+
+    def _sync_video_codecs(self, output_format: str) -> None:
+        current = self.video_codec.currentText()
+        self.video_codec.blockSignals(True)
+        self.video_codec.clear()
+        self.video_codec.addItems(codecs_for_format(output_format))
+        if current in codecs_for_format(output_format):
+            self.video_codec.setCurrentText(current)
+        self.video_codec.blockSignals(False)
+
+    def _on_progress(self, row: int, percent: int) -> None:
+        self._set_status(self.current_table(), row, f"Converting... {percent}%")
+
+    def _on_row_finished(self, row: int, ok: bool, detail: str) -> None:
+        table = self.current_table()
+        if ok:
+            self._set_status(table, row, "Done")
+            item = table.item(row, table.columnCount() - 1)
+            if item:
+                item.setToolTip(detail)
+        else:
+            self._set_status(table, row, "Failed")
+            item = table.item(row, table.columnCount() - 1)
+            if item:
+                item.setToolTip(detail)
+
+    def _on_batch_finished(self, succeeded: int, failed: int) -> None:
+        self._set_busy(False)
+        self.statusBar().showMessage(f"Finished: {succeeded} converted, {failed} failed")
+        if failed:
+            QMessageBox.warning(
+                self,
+                "Conversion finished",
+                f"{succeeded} file(s) converted, {failed} failed.\nHover a Failed row to see the error.",
+            )
+        else:
+            QMessageBox.information(self, "Conversion finished", f"{succeeded} file(s) converted.")
+
+    def _set_status(self, table: QTableWidget, row: int, text: str) -> None:
+        table.setItem(row, table.columnCount() - 1, QTableWidgetItem(text))
+
+    def _set_busy(self, busy: bool) -> None:
+        self.act_add_files.setEnabled(not busy)
+        self.act_add_folder.setEnabled(not busy)
+        self.act_remove.setEnabled(not busy)
+        self.act_convert.setEnabled(not busy)
+        self.act_cancel.setEnabled(busy)
+        self.tabs.setEnabled(not busy)
+
+    def _update_status(self) -> None:
+        count = self.current_table().rowCount()
+        if count == 0:
+            self.statusBar().showMessage("No files loaded")
+        else:
+            self.statusBar().showMessage(f"{count} file(s) in the {self.current_kind()} queue")
+
+    def _default_destination(self) -> Path:
+        desktop = Path.home() / "Desktop"
+        return desktop if desktop.exists() else Path.home()
+
+
+def _format_size(size_bytes: int) -> str:
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KB"
+    return f"{size_bytes / (1024 * 1024):.2f} MB"
+
+
+def _format_duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "—"
+    total = round(seconds)
+    minutes, secs = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours:d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:d}:{secs:02d}"
+
+
+def main() -> None:
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    w = MainWindow()
-    w.show()
+    window = MainWindow()
+    window.show()
     sys.exit(app.exec())
 
 

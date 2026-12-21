@@ -12,7 +12,7 @@ build/
 dist/
 
 # Large binaries (downloaded separately)
-fluxconverter/bin/ffmpeg.exe
+fluxconverter/bin/
 
 # Test files
 *.mp4
@@ -36,4 +36,3 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
-
