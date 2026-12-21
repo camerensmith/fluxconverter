@@ -1,49 +1,45 @@
-import asyncio
 from pathlib import Path
-from typing import Optional
 
 import typer
-import uvicorn
-import yaml
 
-from .core.models import PipelineSpec
-from .runner import run_dry
-from .api import create_app
+from .core.convert import ConvertOptions, Destination, convert_file
+from .core.probe import kind_for_path
 from .gui.main import main as gui_main
 
-
-app = typer.Typer(help="FluxConvert CLI")
-
-
-@app.command()
-def dump_config(config: Path):
-    """Print the resolved configuration (YAML)."""
-    spec = PipelineSpec.model_validate_yaml(config.read_text())
-    typer.echo(yaml.safe_dump(spec.model_dump(), sort_keys=False))
+app = typer.Typer(help="FluxConverter", invoke_without_command=True)
 
 
-@app.command()
-def dry_run(config: Path, preset: Optional[Path] = None):
-    """Validate and print execution plan without running."""
-    asyncio.run(run_dry(config, preset))
-
-
-@app.command("api")
-def run_api(port: int = 7845, host: str = "127.0.0.1"):
-    """Start local API server."""
-    uvicorn.run(create_app(), host=host, port=port)
+@app.callback()
+def default(ctx: typer.Context):
+    """Open the desktop converter when no command is given."""
+    if ctx.invoked_subcommand is None:
+        gui_main()
 
 
 @app.command("gui")
 def run_gui():
-    """Start the GUI application."""
+    """Start the desktop application."""
     gui_main()
 
 
-def main():  # for python -m fluxconvert
+@app.command("convert")
+def convert_command(
+    input_path: Path,
+    output_format: str = typer.Option(..., "--to", help="Output format, such as mp3, mp4, or webp."),
+    output_dir: Path | None = typer.Option(None, "--out", help="Destination folder."),
+):
+    """Convert one file."""
+    kind = kind_for_path(input_path)
+    if kind is None:
+        raise typer.BadParameter(f"Unsupported file type: {input_path.suffix}")
+    destination = Destination(mode="custom", custom_dir=output_dir or input_path.parent)
+    result = convert_file(input_path, ConvertOptions(kind=kind, output_format=output_format), destination)
+    typer.echo(result.output_path)
+
+
+def main():
     app()
 
 
 if __name__ == "__main__":
     main()
-
